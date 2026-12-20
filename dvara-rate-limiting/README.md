@@ -1,38 +1,53 @@
 # dvara-rate-limiting
 
-Rate limiting for the LLM gateway, counted inside the gateway process. The module provides:
+Rate limiting for the LLM gateway. This module provides in-process limits for API keys and concurrent streams, along with workspace-level rate-limit overrides.
 
-- a **per-key rate limiter**: a token bucket for requests per minute and another for tokens per minute;
-- a **concurrent stream limiter**: a count of open streams per workspace;
-- a **per-workspace limit**: a workspace can override the default per-key limits, read from its stored
-  limits or from its metadata.
+## Features
+
+- **Per-key rate limiting:** Separate token buckets for requests per minute and tokens per minute, implemented with Bucket4j.
+- **Concurrent stream limiting:** Tracks open streams separately for each workspace and rejects new streams when the configured limit is reached.
+- **Workspace overrides:** Resolves per-workspace request and token limits, using the typed limits store first and workspace metadata as a fallback.
 
 ## Classes
 
-| Class | What it does |
+| Class | Responsibility |
 | --- | --- |
-| `InProcessRateLimiter` | Per-key token buckets (Bucket4j) for requests and tokens per minute, with optional burst capacity. Fails open if it errors. |
-| `InProcessConcurrentStreamLimiter` | Counts open streams per workspace and refuses a new one once the workspace is at its limit. |
-| `MetadataWorkspaceRateLimitResolver` | Finds a workspace's override: the typed limits store first, otherwise the `rate-limit.requests-per-minute` and `rate-limit.tokens-per-minute` keys in `Workspace.metadata`. Results are cached briefly. |
-| `InProcessRateLimiterAutoConfiguration` | Registers the two in-process limiters, each only when no other `RateLimiter` or `ConcurrentStreamLimiter` bean is present. |
-| `WorkspaceRateLimitResolverAutoConfiguration` | Registers the workspace resolver when no other is present. With no workspace store, every workspace uses the defaults. |
+| `InProcessRateLimiter` | Enforces per-key request and token limits, supports burst capacity, and fails open if an error occurs. |
+| `InProcessConcurrentStreamLimiter` | Tracks open streams per workspace using thread-safe counters. A permit releases the count when the stream closes. |
+| `MetadataWorkspaceRateLimitResolver` | Resolves workspace overrides from the typed limits store first, then from `Workspace.metadata`. Results are cached. |
+| `InProcessRateLimiterAutoConfiguration` | Registers the in-process rate and concurrent stream limiters when custom beans are not present. |
+| `WorkspaceRateLimitResolverAutoConfiguration` | Registers the default workspace resolver when a custom resolver is not present. |
 
-## Settings
+## Configuration
 
-| Property | Default | Meaning |
+| Property | Default | Description |
 | --- | --- | --- |
-| `dvara.llm-gateway.rate-limit.enabled` | `false` | Turns the per-key limiter on. |
-| `dvara.llm-gateway.rate-limit.per-key.requests-per-minute` | `100` | Requests per minute per key. `0` means not enforced. |
-| `dvara.llm-gateway.rate-limit.per-key.tokens-per-minute` | `100000` | Tokens per minute per key. `0` means not enforced. |
-| `dvara.llm-gateway.rate-limit.per-key.requests-burst` | `0` | Request burst capacity. `0` means the same as the rate. |
-| `dvara.llm-gateway.rate-limit.per-key.tokens-burst` | `0` | Token burst capacity. `0` means the same as the rate. |
-| `dvara.llm-gateway.rate-limit.override-cache-ttl-seconds` | `5` | How long a workspace's override is cached. |
+| `dvara.llm-gateway.rate-limit.enabled` | `false` | Enables the per-key rate limiter. |
+| `dvara.llm-gateway.rate-limit.per-key.requests-per-minute` | `100` | Request limit per minute for each API key. `0` disables this limit. |
+| `dvara.llm-gateway.rate-limit.per-key.tokens-per-minute` | `100000` | Token limit per minute for each API key. `0` disables this limit. |
+| `dvara.llm-gateway.rate-limit.per-key.requests-burst` | `0` | Request bucket burst capacity. `0` uses the request rate as the capacity. |
+| `dvara.llm-gateway.rate-limit.per-key.tokens-burst` | `0` | Token bucket burst capacity. `0` uses the token rate as the capacity. |
+| `dvara.llm-gateway.rate-limit.override-cache-ttl-seconds` | `5` | Workspace override cache duration in seconds. |
 
-A workspace override that is not a positive whole number is logged and ignored, so the default applies.
+Workspace metadata overrides use these keys:
 
-## Limits are per process
+- `rate-limit.requests-per-minute`
+- `rate-limit.tokens-per-minute`
 
-Every count here is held in memory in one JVM. Each gateway instance counts on its own, so N replicas
-behind a load balancer admit N times the configured rate, and the limiter logs a warning saying so
-when it is enabled. To share counts across instances, register your own `RateLimiter` or
-`ConcurrentStreamLimiter` bean; the in-process one stands down when another is present.
+The typed workspace limits store takes priority over metadata. Missing values do not override the corresponding global limit. Invalid metadata values (not positive whole numbers) are logged and ignored.
+
+## In-process behavior and limitations
+
+Counters and token buckets are stored in memory within one JVM. Each gateway replica maintains its own counts, so multiple replicas can collectively admit more traffic than a single configured limit. The limiter logs a warning when enabled because of this limitation.
+
+The concurrent stream limiter also counts streams per process. A limit of `0` or less does not restrict stream acquisition. If a shared, distributed implementation is needed, provide your own `RateLimiter` or `ConcurrentStreamLimiter` bean; the corresponding in-process bean is then not registered.
+
+If no workspace repository is available, the default workspace resolver provides no workspace override, so global defaults apply.
+
+## Verification
+
+Run the module tests and verification from the repository root:
+
+```bash
+./mvnw -pl dvara-rate-limiting verify
+```
